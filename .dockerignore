@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+android
+tests
+build.log
+deploy.log
+**/node_modules
+relay/data
+relay/logs
+*.apk
+*.md

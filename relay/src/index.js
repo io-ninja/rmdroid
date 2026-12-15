@@ -6,7 +6,7 @@ const relay = createRelayServer(config);
 
 const { host, port } = await relay.start();
 console.log(
-  `[rmdroid-relay] listening on http://${host}:${port} (WS: /ws/phone, API: /api/*)`
+  `[rmdroid-relay] listening on http://${host}:${port} (WS: /ws/phone, API: /api/*, Pair: /pair/:code)`
 );
 console.log(
   `[rmdroid-relay] audit log: ${config.auditLogPath} | approval timeout: ${config.approvalTimeoutMs}ms`

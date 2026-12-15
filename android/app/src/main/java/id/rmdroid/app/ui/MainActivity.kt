@@ -23,8 +23,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import id.rmdroid.app.R
 import id.rmdroid.app.data.ActionLogStore
+import id.rmdroid.app.data.PairingParseResult
+import id.rmdroid.app.data.PairingPayloadParser
 import id.rmdroid.app.data.PreferencesStore
 import id.rmdroid.app.databinding.ActivityMainBinding
 import id.rmdroid.app.service.ConnectionStatus
@@ -58,6 +62,29 @@ class MainActivity : AppCompatActivity() {
             refreshPermissionsSummary()
         }
 
+    private val qrScanLauncher =
+        registerForActivityResult(ScanContract()) { result ->
+            val contents = result.contents
+            if (contents.isNullOrBlank()) {
+                Toast.makeText(this, "Scan QR dibatalkan", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            applyPairingText(contents, allowPlainFallback = false, sourceLabel = "QR")
+        }
+
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                launchQrScanner()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Izin kamera ditolak. Gunakan tombol Paste Pairing dari clipboard.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -89,6 +116,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners(deviceId: String) {
+        binding.btnScanQrPairing.setOnClickListener {
+            val hasCameraPerm = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasCameraPerm) {
+                launchQrScanner()
+            } else {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
+
+        binding.btnPastePairing.setOnClickListener {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip
+            val raw = if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+            } else {
+                ""
+            }
+            applyPairingText(raw, allowPlainFallback = true, sourceLabel = "clipboard")
+        }
+
         binding.btnCopyDeviceId.setOnClickListener {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("rmdroid Device ID", deviceId))
@@ -183,6 +233,71 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun launchQrScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt(getString(R.string.qr_scan_prompt))
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+            setBarcodeImageEnabled(false)
+        }
+        qrScanLauncher.launch(options)
+    }
+
+    private fun applyPairingText(raw: String, allowPlainFallback: Boolean, sourceLabel: String) {
+        when (val parsed = PairingPayloadParser.parse(raw, allowPlainFallback)) {
+            is PairingParseResult.FullPairing -> {
+                binding.editRelayUrl.setText(parsed.relayUrl)
+                binding.editPhoneToken.setText(parsed.phoneToken)
+                prefs.relayUrl = parsed.relayUrl
+                prefs.phoneToken = parsed.phoneToken
+                ActionLogStore.record(
+                    "pairing",
+                    "pair_imported",
+                    "OK",
+                    "URL & token diisi otomatis dari $sourceLabel"
+                )
+                Toast.makeText(
+                    this,
+                    "Pairing dari $sourceLabel berhasil! URL & token terisi. Tekan Hubungkan.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            is PairingParseResult.TokenOnly -> {
+                binding.editPhoneToken.setText(parsed.phoneToken)
+                prefs.phoneToken = parsed.phoneToken
+                val currentUrl = binding.editRelayUrl.text?.toString().orEmpty().trim()
+                if (currentUrl.isEmpty() || currentUrl == DEFAULT_PLACEHOLDER_URL) {
+                    binding.editRelayUrl.setText(DEFAULT_PUBLIC_RELAY_URL)
+                    prefs.relayUrl = DEFAULT_PUBLIC_RELAY_URL
+                }
+                ActionLogStore.record(
+                    "pairing",
+                    "pair_token_pasted",
+                    "OK",
+                    "Token diisi dari $sourceLabel"
+                )
+                Toast.makeText(
+                    this,
+                    "Token dari $sourceLabel berhasil diisi. Periksa URL lalu tekan Hubungkan.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            is PairingParseResult.UrlOnly -> {
+                binding.editRelayUrl.setText(parsed.relayUrl)
+                prefs.relayUrl = parsed.relayUrl
+                Toast.makeText(
+                    this,
+                    "Relay URL dari $sourceLabel berhasil diisi.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            is PairingParseResult.Error -> {
+                Toast.makeText(this, parsed.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun observeState() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -266,5 +381,10 @@ class MainActivity : AppCompatActivity() {
             appendLine("${flag(postNotif)} Izin Notifikasi Popup")
             append("${flag(overlay)} Popup Overlay (direkomendasikan)")
         }
+    }
+
+    companion object {
+        private const val DEFAULT_PLACEHOLDER_URL = "wss://your-relay.example.com/ws/phone"
+        private const val DEFAULT_PUBLIC_RELAY_URL = "wss://rmdroid.i-o.my.id/ws/phone"
     }
 }

@@ -86,6 +86,22 @@ export function loadRelayConfig(overrides = {}) {
     REPO_ROOT,
     env.REGISTERED_DEVICE_PATH || './relay/data/registered-device.json'
   );
+  const pairStorePath = path.resolve(
+    REPO_ROOT,
+    env.PAIR_STORE_PATH || './relay/data/pair-codes.json'
+  );
+  const publicBaseUrl = (
+    env.RELAY_PUBLIC_URL || 'https://rmdroid.i-o.my.id'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const publicWsUrl = (
+    env.RELAY_PUBLIC_WS_URL || 'wss://rmdroid.i-o.my.id/ws/phone'
+  ).trim();
+  const pairTtlMs = Math.max(
+    1000,
+    Math.min(3600000, Number(env.PAIR_TTL_MS ?? 600000))
+  );
 
   return {
     host,
@@ -97,6 +113,10 @@ export function loadRelayConfig(overrides = {}) {
     commandTimeoutMs,
     auditLogPath,
     registeredDevicePath,
+    pairStorePath,
+    publicBaseUrl,
+    publicWsUrl,
+    pairTtlMs,
     heartbeatIntervalMs: Number(env.HEARTBEAT_INTERVAL_MS ?? 25000),
   };
 }

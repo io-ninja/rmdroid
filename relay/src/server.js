@@ -3,6 +3,7 @@ import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ALL_ACTIONS, requiresApproval } from './config.js';
 import { AuditLogger } from './audit.js';
+import { PairingManager, renderPairingPage } from './pairing.js';
 import {
   DeviceRegistry,
   isValidDeviceId,
@@ -47,11 +48,29 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
+function sendNotFound(res) {
+  const body = 'Not Found\n';
+  res.writeHead(404, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+    Pragma: 'no-cache',
+    'Referrer-Policy': 'no-referrer',
+    'X-Robots-Tag': 'noindex, nofollow',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
 export function createRelayServer(config) {
   const audit = new AuditLogger(config.auditLogPath);
   const deviceRegistry = new DeviceRegistry({
     allowedDeviceId: config.allowedDeviceId,
     storePath: config.registeredDevicePath,
+  });
+  const pairingManager = new PairingManager({
+    ttlMs: config.pairTtlMs,
+    storePath: config.pairStorePath || null,
   });
 
   const startedAt = Date.now();
@@ -405,7 +424,67 @@ export function createRelayServer(config) {
   });
 
   const server = http.createServer(async (req, res) => {
-    // Every HTTP route requires RELAY_INTERNAL_TOKEN
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+
+    // Public one-time pairing page: GET /pair/<128-bit-hex-code>
+    // Handled before RELAY_INTERNAL_TOKEN check; missing/invalid/expired/reused codes return 404.
+    if (url.pathname === '/pair' || url.pathname.startsWith('/pair/')) {
+      if (req.method !== 'GET') {
+        return sendNotFound(res);
+      }
+      const code = url.pathname.slice('/pair/'.length);
+      if (!code || code.includes('/')) {
+        return sendNotFound(res);
+      }
+
+      const consumed = pairingManager.consume(code);
+      if (!consumed.ok) {
+        audit.log('pair_rejected', {
+          reason: consumed.reason,
+          remoteAddress: req.socket.remoteAddress,
+        });
+        return sendNotFound(res);
+      }
+
+      audit.log('pair_consumed', {
+        codeId: consumed.codeId,
+        remoteAddress: req.socket.remoteAddress,
+      });
+
+      try {
+        const html = await renderPairingPage({
+          relayWsUrl: config.publicWsUrl || 'wss://rmdroid.i-o.my.id/ws/phone',
+          phoneToken: config.phoneToken,
+        });
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html),
+          'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+          Pragma: 'no-cache',
+          Expires: '0',
+          'Referrer-Policy': 'no-referrer',
+          'X-Robots-Tag': 'noindex, nofollow, noarchive',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy':
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;",
+        });
+        res.end(html);
+      } catch (err) {
+        audit.log('pair_render_error', {
+          codeId: consumed.codeId,
+          error: err.message,
+        });
+        res.writeHead(500, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end('Internal Server Error\n');
+      }
+      return;
+    }
+
+    // Every other HTTP route requires RELAY_INTERNAL_TOKEN
     if (!verifyBearerHeader(req.headers.authorization, config.internalToken)) {
       audit.log('http_auth_failed', {
         method: req.method,
@@ -414,8 +493,6 @@ export function createRelayServer(config) {
       });
       return sendJson(res, 401, { error: 'Unauthorized' });
     }
-
-    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
     try {
       if (req.method === 'GET' && url.pathname === '/api/health') {
@@ -441,6 +518,26 @@ export function createRelayServer(config) {
         const limit = Number(url.searchParams.get('limit') || 50);
         return sendJson(res, 200, {
           entries: audit.readRecent(limit),
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/pair/create') {
+        const body = await readJsonBody(req);
+        const created = pairingManager.create(body?.ttlMs);
+        const baseUrl = (
+          config.publicBaseUrl || 'https://rmdroid.i-o.my.id'
+        ).replace(/\/+$/, '');
+        const pairUrl = `${baseUrl}/pair/${created.code}`;
+        audit.log('pair_created', {
+          codeId: created.codeId,
+          expiresAt: created.expiresAt,
+          ttlMs: created.ttlMs,
+        });
+        return sendJson(res, 201, {
+          code: created.code,
+          pairUrl,
+          expiresAt: created.expiresAt,
+          ttlSec: Math.round(created.ttlMs / 1000),
         });
       }
 
@@ -531,6 +628,7 @@ export function createRelayServer(config) {
     wss,
     audit,
     deviceRegistry,
+    pairingManager,
     getState: () => ({
       ...phoneState,
       registeredDeviceId: deviceRegistry.getRegisteredDeviceId(),

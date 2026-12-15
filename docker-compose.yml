@@ -1,0 +1,66 @@
+services:
+  relay:
+    build:
+      context: .
+      target: relay
+    image: rmdroid-relay:latest
+    container_name: rmdroid-relay
+    restart: unless-stopped
+    environment:
+      RELAY_HOST: "0.0.0.0"
+      RELAY_PORT: "8787"
+      AUDIT_LOG_PATH: "/app/relay/logs/audit.jsonl"
+      REGISTERED_DEVICE_PATH: "/app/relay/data/registered-device.json"
+      PAIR_STORE_PATH: "/app/relay/data/pair-codes.json"
+      RELAY_PUBLIC_URL: "${RELAY_PUBLIC_URL:-https://rmdroid.i-o.my.id}"
+      RELAY_PUBLIC_WS_URL: "${RELAY_PUBLIC_WS_URL:-wss://rmdroid.i-o.my.id/ws/phone}"
+      PAIR_TTL_MS: "${PAIR_TTL_MS:-600000}"
+    # Hanya bind ke 127.0.0.1; akses HP publik lewat Cloudflare Tunnel.
+    # Catatan VPS uy: 127.0.0.1:8787 sedang dipakai headroom.service,
+    # jadi host publish default diarahkan ke 127.0.0.1:8789 (port container tetap 8787).
+    # Set RELAY_PUBLISH_PORT=8787 di .env jika 8787 sudah kosong.
+    ports:
+      - "127.0.0.1:${RELAY_PUBLISH_PORT:-8789}:8787"
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./relay/data:/app/relay/data
+      - ./relay/logs:/app/relay/logs
+    healthcheck:
+      test: ["CMD-SHELL", "node /app/scripts/healthcheck.mjs relay"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - rmdroid
+
+  mcp:
+    build:
+      context: .
+      target: mcp
+    image: rmdroid-mcp:latest
+    container_name: rmdroid-mcp
+    restart: unless-stopped
+    environment:
+      MCP_HOST: "0.0.0.0"
+      MCP_PORT: "8788"
+      RELAY_BASE_URL: "http://relay:8787"
+    # Hanya bind ke 127.0.0.1:8788 untuk MCP client / agen lokal di VPS.
+    ports:
+      - "127.0.0.1:${MCP_PUBLISH_PORT:-8788}:8788"
+    volumes:
+      - ./.env:/app/.env:ro
+    depends_on:
+      - relay
+    healthcheck:
+      test: ["CMD-SHELL", "node /app/scripts/healthcheck.mjs mcp"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - rmdroid
+
+networks:
+  rmdroid:
+    driver: bridge

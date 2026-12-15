@@ -2,9 +2,12 @@
 .env
 .env.*
 !.env.example
+pair-url.txt
 relay/data/
 relay/logs/
 build.log
+deploy.log
+pair.log
 
 # Node
 node_modules/

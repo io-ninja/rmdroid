@@ -12,4 +12,7 @@
     <string name="reenable_kill_switch">NONAKTIFKAN MODE DARURAT</string>
     <string name="btn_approve">IZINKAN</string>
     <string name="btn_deny">TOLAK</string>
+    <string name="btn_scan_qr_pairing">Scan QR Pairing</string>
+    <string name="btn_paste_pairing">Paste Pairing</string>
+    <string name="qr_scan_prompt">Arahkan kamera ke QR pairing rmdroid</string>
 </resources>

@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "gen-env": "node scripts/generate-env.mjs",
+    "pair": "node scripts/create-pair-url.mjs",
     "start:relay": "node relay/src/index.js",
     "start:mcp": "node mcp/src/index.js",
     "mock-phone": "node relay/src/mock-phone.js",
