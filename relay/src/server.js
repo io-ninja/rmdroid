@@ -3,7 +3,13 @@ import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ALL_ACTIONS, requiresApproval } from './config.js';
 import { AuditLogger } from './audit.js';
-import { PairingManager, renderPairingPage } from './pairing.js';
+import {
+  PairingManager,
+  PairRateLimiter,
+  renderPairingEntryPage,
+  renderPairingErrorPage,
+  renderPairingPage,
+} from './pairing.js';
 import {
   DeviceRegistry,
   isValidDeviceId,
@@ -48,7 +54,51 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function sendNotFound(res) {
+function getClientIp(req) {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) {
+    return cfIp.trim().slice(0, 64);
+  }
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    const first = xff.split(',')[0].trim();
+    if (first) return first.slice(0, 64);
+  }
+  return String(req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function acceptsHtml(req) {
+  return String(req.headers.accept || '').includes('text/html');
+}
+
+function sendHtml(res, statusCode, html, extraHeaders = {}) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': Buffer.byteLength(html),
+    'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+    Pragma: 'no-cache',
+    Expires: '0',
+    'Referrer-Policy': 'no-referrer',
+    'X-Robots-Tag': 'noindex, nofollow, noarchive',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy':
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;",
+    ...extraHeaders,
+  });
+  res.end(html);
+}
+
+function sendNotFound(res, req = null) {
+  if (req && acceptsHtml(req)) {
+    const html = renderPairingErrorPage({
+      title: 'Kode Pairing Tidak Ditemukan',
+      message:
+        'Kode pairing tidak valid, sudah digunakan, atau sudah kedaluwarsa. Minta kode 6 digit baru lalu coba lagi.',
+      showRetryLink: true,
+    });
+    return sendHtml(res, 404, html);
+  }
   const body = 'Not Found\n';
   res.writeHead(404, {
     'Content-Type': 'text/plain; charset=utf-8',
@@ -57,6 +107,43 @@ function sendNotFound(res) {
     Pragma: 'no-cache',
     'Referrer-Policy': 'no-referrer',
     'X-Robots-Tag': 'noindex, nofollow',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function sendRateLimited(req, res, retryAfterSec, asJson = false) {
+  const retryStr = String(Math.max(1, Number(retryAfterSec) || 60));
+  if (asJson) {
+    const body = JSON.stringify({
+      ok: false,
+      error: `Terlalu banyak percobaan kode salah. Coba lagi dalam ${retryStr} detik.`,
+      retryAfterSec: Number(retryStr),
+    });
+    res.writeHead(429, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store',
+      'Retry-After': retryStr,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(body);
+    return;
+  }
+  if (acceptsHtml(req)) {
+    const html = renderPairingErrorPage({
+      title: 'Terlalu Banyak Percobaan',
+      message: `Terlalu banyak percobaan kode pairing yang salah. Silakan tunggu ${retryStr} detik sebelum mencoba lagi.`,
+      showRetryLink: false,
+    });
+    return sendHtml(res, 429, html, { 'Retry-After': retryStr });
+  }
+  const body = 'Too Many Requests\n';
+  res.writeHead(429, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    'Retry-After': retryStr,
     'X-Content-Type-Options': 'nosniff',
   });
   res.end(body);
@@ -71,7 +158,9 @@ export function createRelayServer(config) {
   const pairingManager = new PairingManager({
     ttlMs: config.pairTtlMs,
     storePath: config.pairStorePath || null,
+    hashSecret: config.internalToken || '',
   });
+  const pairRateLimiter = new PairRateLimiter(config.pairRateLimit || {});
 
   const startedAt = Date.now();
   let phoneSocket = null;
@@ -426,53 +515,179 @@ export function createRelayServer(config) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
-    // Public one-time pairing page: GET /pair/<128-bit-hex-code>
-    // Handled before RELAY_INTERNAL_TOKEN check; missing/invalid/expired/reused codes return 404.
-    if (url.pathname === '/pair' || url.pathname.startsWith('/pair/')) {
-      if (req.method !== 'GET') {
-        return sendNotFound(res);
+    if (req.method === 'GET' && url.pathname === '/favicon.ico') {
+      res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+      res.end();
+      return;
+    }
+
+    // Public pairing routes (handled before RELAY_INTERNAL_TOKEN check)
+    // 1. POST /pair/exchange — Android app exchanges a 6-digit code for relay_url + phone_token
+    if (url.pathname === '/pair/exchange') {
+      if (req.method !== 'POST') {
+        res.writeHead(405, {
+          'Content-Type': 'application/json; charset=utf-8',
+          Allow: 'POST',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }));
+        return;
       }
+
+      const clientIp = getClientIp(req);
+      const limitCheck = pairRateLimiter.check(clientIp);
+      if (!limitCheck.allowed) {
+        audit.log('pair_rate_limited', {
+          endpoint: 'exchange',
+          scope: limitCheck.scope,
+          clientIp,
+          retryAfterSec: limitCheck.retryAfterSec,
+        });
+        return sendRateLimited(req, res, limitCheck.retryAfterSec, true);
+      }
+
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, {
+          ok: false,
+          error: err.message,
+        });
+      }
+
+      const consumed = pairingManager.consume(body?.code);
+      if (!consumed.ok) {
+        const failState = pairRateLimiter.recordFailure(clientIp);
+        audit.log('pair_rejected', {
+          endpoint: 'exchange',
+          reason: consumed.reason,
+          clientIp,
+          attemptsRemaining: failState.attemptsRemaining,
+        });
+        if (failState.blocked) {
+          audit.log('pair_rate_limited', {
+            endpoint: 'exchange',
+            scope: failState.scope,
+            clientIp,
+            retryAfterSec: failState.retryAfterSec,
+          });
+          return sendRateLimited(req, res, failState.retryAfterSec, true);
+        }
+        return sendJson(res, 404, {
+          ok: false,
+          error: 'Kode pairing tidak valid, sudah digunakan, atau kedaluwarsa.',
+        });
+      }
+
+      pairRateLimiter.recordSuccess(clientIp);
+      const deviceId =
+        typeof body?.deviceId === 'string' && body.deviceId.trim()
+          ? body.deviceId.trim().slice(0, 128)
+          : null;
+      audit.log('pair_exchanged', {
+        codeId: consumed.codeId,
+        clientIp,
+        deviceId,
+      });
+
+      const responseBody = JSON.stringify({
+        ok: true,
+        relay_url: config.publicWsUrl || 'wss://rmdroid.i-o.my.id/ws/phone',
+        phone_token: config.phoneToken,
+      });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(responseBody),
+        'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+        Pragma: 'no-cache',
+        Expires: '0',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(responseBody);
+      return;
+    }
+
+    // 2. GET /pair — clean 6-digit code entry page (exposes zero secrets)
+    if (url.pathname === '/pair' || url.pathname === '/pair/') {
+      if (req.method !== 'GET') {
+        res.writeHead(405, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          Allow: 'GET',
+          'Cache-Control': 'no-store',
+        });
+        res.end('Method Not Allowed\n');
+        return;
+      }
+      return sendHtml(res, 200, renderPairingEntryPage());
+    }
+
+    // 3. GET /pair/<6-digit-code> — displays QR + 6-digit code, reusable until expiry or pairing succeeds
+    if (url.pathname.startsWith('/pair/')) {
+      if (req.method !== 'GET') {
+        res.writeHead(405, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          Allow: 'GET',
+          'Cache-Control': 'no-store',
+        });
+        res.end('Method Not Allowed\n');
+        return;
+      }
+
       const code = url.pathname.slice('/pair/'.length);
       if (!code || code.includes('/')) {
-        return sendNotFound(res);
+        return sendNotFound(res, req);
       }
 
-      const consumed = pairingManager.consume(code);
-      if (!consumed.ok) {
-        audit.log('pair_rejected', {
-          reason: consumed.reason,
-          remoteAddress: req.socket.remoteAddress,
+      const clientIp = getClientIp(req);
+      const limitCheck = pairRateLimiter.check(clientIp);
+      if (!limitCheck.allowed) {
+        audit.log('pair_rate_limited', {
+          endpoint: 'page',
+          scope: limitCheck.scope,
+          clientIp,
+          retryAfterSec: limitCheck.retryAfterSec,
         });
-        return sendNotFound(res);
+        return sendRateLimited(req, res, limitCheck.retryAfterSec, false);
       }
 
-      audit.log('pair_consumed', {
-        codeId: consumed.codeId,
-        remoteAddress: req.socket.remoteAddress,
+      const verified = pairingManager.verify(code);
+      if (!verified.ok) {
+        const failState = pairRateLimiter.recordFailure(clientIp);
+        audit.log('pair_rejected', {
+          endpoint: 'page',
+          reason: verified.reason,
+          clientIp,
+          attemptsRemaining: failState.attemptsRemaining,
+        });
+        if (failState.blocked) {
+          audit.log('pair_rate_limited', {
+            endpoint: 'page',
+            scope: failState.scope,
+            clientIp,
+            retryAfterSec: failState.retryAfterSec,
+          });
+          return sendRateLimited(req, res, failState.retryAfterSec, false);
+        }
+        return sendNotFound(res, req);
+      }
+
+      audit.log('pair_viewed', {
+        codeId: verified.codeId,
+        clientIp,
       });
 
       try {
         const html = await renderPairingPage({
+          pairCode: verified.code,
           relayWsUrl: config.publicWsUrl || 'wss://rmdroid.i-o.my.id/ws/phone',
           phoneToken: config.phoneToken,
+          expiresAt: verified.expiresAt,
         });
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Content-Length': Buffer.byteLength(html),
-          'Cache-Control': 'no-store, no-cache, must-revalidate, private',
-          Pragma: 'no-cache',
-          Expires: '0',
-          'Referrer-Policy': 'no-referrer',
-          'X-Robots-Tag': 'noindex, nofollow, noarchive',
-          'X-Content-Type-Options': 'nosniff',
-          'X-Frame-Options': 'DENY',
-          'Content-Security-Policy':
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;",
-        });
-        res.end(html);
+        sendHtml(res, 200, html);
       } catch (err) {
         audit.log('pair_render_error', {
-          codeId: consumed.codeId,
+          codeId: verified.codeId,
           error: err.message,
         });
         res.writeHead(500, {
@@ -601,8 +816,23 @@ export function createRelayServer(config) {
       return;
     }
 
+    const headerPairCode = String(req.headers['x-pair-code'] || '').trim();
+    if (headerPairCode) {
+      const completed = pairingManager.consume(headerPairCode);
+      if (completed.ok) {
+        audit.log('pair_completed_ws', {
+          codeId: completed.codeId,
+          deviceId,
+        });
+      }
+    }
+
     if (authz.newlyRegistered) {
       audit.log('phone_registered', { deviceId });
+      const cleared = pairingManager.clearAll();
+      if (cleared > 0) {
+        audit.log('pair_cleared_on_registration', { deviceId, cleared });
+      }
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -629,6 +859,7 @@ export function createRelayServer(config) {
     audit,
     deviceRegistry,
     pairingManager,
+    pairRateLimiter,
     getState: () => ({
       ...phoneState,
       registeredDeviceId: deviceRegistry.getRegisteredDeviceId(),

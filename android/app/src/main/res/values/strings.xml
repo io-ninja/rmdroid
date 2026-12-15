@@ -14,5 +14,8 @@
     <string name="btn_deny">TOLAK</string>
     <string name="btn_scan_qr_pairing">Scan QR Pairing</string>
     <string name="btn_paste_pairing">Paste Pairing</string>
+    <string name="hint_pair_code">Kode Pairing 6 Digit</string>
+    <string name="btn_pair_code">Pair</string>
+    <string name="btn_pairing_in_progress">Memproses…</string>
     <string name="qr_scan_prompt">Arahkan kamera ke QR pairing rmdroid</string>
 </resources>

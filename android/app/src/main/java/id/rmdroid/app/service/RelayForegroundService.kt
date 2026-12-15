@@ -104,6 +104,10 @@ class RelayForegroundService : Service() {
                 val url = prefs.relayUrl
                 val token = prefs.phoneToken
                 val deviceId = prefs.getOrCreateDeviceId()
+                val pairCode = prefs.pendingPairCode
+                if (pairCode.isNotBlank()) {
+                    prefs.pendingPairCode = ""
+                }
                 if (url.isBlank() || token.isBlank()) {
                     RelayWebSocketClient.disconnect("Missing relay configuration", isKillSwitch = false)
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -111,7 +115,7 @@ class RelayForegroundService : Service() {
                     return START_NOT_STICKY
                 }
                 // Singleton client ignores duplicate connect calls when already connecting/connected
-                RelayWebSocketClient.connect(url, token, deviceId)
+                RelayWebSocketClient.connect(url, token, deviceId, pairCode)
                 return START_STICKY
             }
         }

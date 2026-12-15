@@ -351,7 +351,7 @@ test('rmdroid E2E: relay-enforced timeout cancels hung popup and same-device rec
   }
 });
 
-test('rmdroid E2E: one-time pairing endpoint (128-bit code, QR + token, single-use, 10m TTL, 404 on invalid/reused/expired)', async () => {
+test('rmdroid E2E: 6-digit pairing (15m TTL, multi-open /pair page, /pair/exchange, disk sync, rate-limit, expiry)', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rmdroid-pair-'));
   const auditLogPath = path.join(tmpDir, 'audit.jsonl');
   const registeredDevicePath = path.join(tmpDir, 'registered-device.json');
@@ -373,7 +373,15 @@ test('rmdroid E2E: one-time pairing endpoint (128-bit code, QR + token, single-u
     pairStorePath,
     publicBaseUrl: 'https://rmdroid.i-o.my.id',
     publicWsUrl: 'wss://rmdroid.i-o.my.id/ws/phone',
-    pairTtlMs: 600000,
+    pairTtlMs: 900000,
+    pairRateLimit: {
+      maxIpFailures: 3,
+      ipWindowMs: 60000,
+      ipBlockMs: 60000,
+      maxGlobalFailures: 20,
+      globalWindowMs: 60000,
+      globalBlockMs: 60000,
+    },
     heartbeatIntervalMs: 60000,
   });
 
@@ -381,11 +389,20 @@ test('rmdroid E2E: one-time pairing endpoint (128-bit code, QR + token, single-u
   const relayHttpBase = `http://127.0.0.1:${relayAddr.port}`;
 
   try {
-    // 1. Missing or invalid codes must return 404 (not 401)
-    assert.equal((await fetch(`${relayHttpBase}/pair`)).status, 404);
-    assert.equal((await fetch(`${relayHttpBase}/pair/`)).status, 404);
-    assert.equal((await fetch(`${relayHttpBase}/pair/invalid-code`)).status, 404);
-    assert.equal((await fetch(`${relayHttpBase}/pair/${'a'.repeat(32)}`)).status, 404);
+    // 1. /pair entry page returns 200 without leaking secrets
+    const entryRes = await fetch(`${relayHttpBase}/pair`);
+    assert.equal(entryRes.status, 200);
+    const entryHtml = await entryRes.text();
+    assert.ok(!entryHtml.includes(phoneToken), '/pair entry page must never leak PHONE_TOKEN');
+    assert.ok(entryHtml.includes('6 digit'), '/pair entry page should prompt for 6-digit code');
+
+    // Invalid codes return 404 (use separate IP header so main IP is clean)
+    assert.equal(
+      (await fetch(`${relayHttpBase}/pair/invalid-code`, {
+        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      })).status,
+      404
+    );
 
     // 2. Creating a pairing code requires RELAY_INTERNAL_TOKEN
     const unauthCreate = await fetch(`${relayHttpBase}/api/pair/create`, {
@@ -395,7 +412,7 @@ test('rmdroid E2E: one-time pairing endpoint (128-bit code, QR + token, single-u
     });
     assert.equal(unauthCreate.status, 401);
 
-    // 3. Create valid 128-bit code (32 lowercase hex chars, 600s default TTL)
+    // 3. Create valid 6-digit code (900s = 15m default TTL)
     const createRes = await fetch(`${relayHttpBase}/api/pair/create`, {
       method: 'POST',
       headers: {
@@ -406,33 +423,101 @@ test('rmdroid E2E: one-time pairing endpoint (128-bit code, QR + token, single-u
     });
     assert.equal(createRes.status, 201);
     const created = await createRes.json();
-    assert.match(created.code, /^[a-f0-9]{32}$/, 'Pairing code must be 128-bit hex');
+    assert.match(created.code, /^\d{6}$/, 'Pairing code must be 6 digits');
     assert.equal(created.pairUrl, `https://rmdroid.i-o.my.id/pair/${created.code}`);
-    assert.equal(created.ttlSec, 600);
+    assert.equal(created.ttlSec, 900);
 
-    // Verify raw code is NOT stored in pair-codes.json (only sha256 hash)
+    // Verify raw code is NOT stored in pair-codes.json (only keyed hash)
     const storeRaw = fs.readFileSync(pairStorePath, 'utf8');
     assert.ok(!storeRaw.includes(created.code), 'Raw pairing code must not be stored on disk');
+    const storeParsed = JSON.parse(storeRaw);
+    assert.equal(storeParsed.entries.length, 1, 'pair-codes.json must contain the created entry');
 
-    // HEAD request must return 404 and NOT consume the code
+    // HEAD request must return 405 and NOT consume the code
     const headRes = await fetch(`${relayHttpBase}/pair/${created.code}`, { method: 'HEAD' });
-    assert.equal(headRes.status, 404);
+    assert.equal(headRes.status, 405);
 
-    // 4. First GET succeeds with QR SVG, relay_url, and phone_token
-    const firstRes = await fetch(`${relayHttpBase}/pair/${created.code}`);
-    assert.equal(firstRes.status, 200);
-    assert.match(firstRes.headers.get('content-type') || '', /text\/html/);
-    assert.match(firstRes.headers.get('cache-control') || '', /no-store/);
-    const html = await firstRes.text();
-    assert.ok(html.includes('<svg'), 'Pairing page must include inline QR SVG');
-    assert.ok(html.includes('wss://rmdroid.i-o.my.id/ws/phone'), 'Pairing page must include relay_url');
-    assert.ok(html.includes(phoneToken), 'Pairing page must include phone_token for manual copy');
+    // 4. GET /pair/<code> succeeds MULTIPLE times (does not burn on preview/refresh!)
+    for (let i = 0; i < 3; i += 1) {
+      const viewRes = await fetch(`${relayHttpBase}/pair/${created.code}`, {
+        headers: { 'CF-Connecting-IP': '198.51.100.20' },
+      });
+      assert.equal(viewRes.status, 200, `GET /pair/<code> attempt ${i + 1} must succeed`);
+      assert.match(viewRes.headers.get('content-type') || '', /text\/html/);
+      assert.match(viewRes.headers.get('cache-control') || '', /no-store/);
+      const html = await viewRes.text();
+      assert.ok(html.includes('<svg'), 'Pairing page must include inline QR SVG');
+      assert.ok(
+        html.includes(`${created.code.slice(0, 3)} ${created.code.slice(3)}`),
+        'Pairing page must display 6-digit code'
+      );
+      assert.ok(html.includes('wss://rmdroid.i-o.my.id/ws/phone'), 'Pairing page must include relay_url');
+      assert.ok(html.includes(phoneToken), 'Pairing page must include phone_token for manual copy');
+    }
 
-    // 5. Second GET with the same code MUST return 404 (single-use)
-    const secondRes = await fetch(`${relayHttpBase}/pair/${created.code}`);
-    assert.equal(secondRes.status, 404, 'Reused pairing code must return 404');
+    // 5. POST /pair/exchange succeeds and consumes the code (pairing complete)
+    const exchangeRes = await fetch(`${relayHttpBase}/pair/exchange`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.20',
+      },
+      body: JSON.stringify({
+        code: `${created.code.slice(0, 3)}-${created.code.slice(3)}`,
+        deviceId: 'asca-pixel-test',
+      }),
+    });
+    assert.equal(exchangeRes.status, 200);
+    const exchanged = await exchangeRes.json();
+    assert.equal(exchanged.ok, true);
+    assert.equal(exchanged.relay_url, 'wss://rmdroid.i-o.my.id/ws/phone');
+    assert.equal(exchanged.phone_token, phoneToken);
 
-    // 6. Expired pairing code MUST return 404
+    // 6. After pairing succeeds, both GET /pair/<code> and POST /pair/exchange return 404
+    const afterView = await fetch(`${relayHttpBase}/pair/${created.code}`, {
+      headers: { 'CF-Connecting-IP': '198.51.100.21' },
+    });
+    assert.equal(afterView.status, 404, 'Code must be invalidated after successful pairing');
+
+    const afterExchange = await fetch(`${relayHttpBase}/pair/exchange`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.22',
+      },
+      body: JSON.stringify({ code: created.code }),
+    });
+    assert.equal(afterExchange.status, 404, 'Reused exchange must return 404');
+
+    // 7. Rate-limit failed pairing attempts per IP (configured maxIpFailures = 3)
+    const attackerIp = '198.51.100.99';
+    const f1 = await fetch(`${relayHttpBase}/pair/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': attackerIp },
+      body: JSON.stringify({ code: '000001' }),
+    });
+    assert.equal(f1.status, 404);
+    const f2 = await fetch(`${relayHttpBase}/pair/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': attackerIp },
+      body: JSON.stringify({ code: '000002' }),
+    });
+    assert.equal(f2.status, 404);
+    const f3 = await fetch(`${relayHttpBase}/pair/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': attackerIp },
+      body: JSON.stringify({ code: '000003' }),
+    });
+    assert.equal(f3.status, 429, '3rd failed attempt must trigger rate limit 429');
+    assert.ok(Number(f3.headers.get('retry-after')) > 0, '429 must include Retry-After header');
+
+    // Subsequent attempt from blocked IP is immediately rejected with 429
+    const f4 = await fetch(`${relayHttpBase}/pair/000004`, {
+      headers: { 'CF-Connecting-IP': attackerIp },
+    });
+    assert.equal(f4.status, 429);
+
+    // 8. Expired pairing code MUST return 404
     const shortRes = await fetch(`${relayHttpBase}/api/pair/create`, {
       method: 'POST',
       headers: {
@@ -444,16 +529,38 @@ test('rmdroid E2E: one-time pairing endpoint (128-bit code, QR + token, single-u
     assert.equal(shortRes.status, 201);
     const shortCreated = await shortRes.json();
     await new Promise((r) => setTimeout(r, 1150));
-    const expiredRes = await fetch(`${relayHttpBase}/pair/${shortCreated.code}`);
+    const expiredRes = await fetch(`${relayHttpBase}/pair/${shortCreated.code}`, {
+      headers: { 'CF-Connecting-IP': '198.51.100.30' },
+    });
     assert.equal(expiredRes.status, 404, 'Expired pairing code must return 404');
 
-    // 7. Audit log must record pairing events without leaking raw code or phoneToken
+    // 9. Disk sync: external modification to pair-codes.json is picked up by PairingManager
+    const externalCode = '739154';
+    const externalHash = crypto
+      .createHmac('sha256', internalToken)
+      .update(externalCode, 'utf8')
+      .digest('hex');
+    fs.writeFileSync(
+      pairStorePath,
+      JSON.stringify({
+        entries: [{ hash: externalHash, createdAt: Date.now(), expiresAt: Date.now() + 60000 }],
+      }),
+      { mode: 0o600 }
+    );
+    const syncedRes = await fetch(`${relayHttpBase}/pair/${externalCode}`, {
+      headers: { 'CF-Connecting-IP': '198.51.100.31' },
+    });
+    assert.equal(syncedRes.status, 200, 'Relay must pick up codes written to shared pair-codes.json');
+
+    // 10. Audit log must record pairing events without leaking raw code or phoneToken
     const auditRaw = fs.readFileSync(auditLogPath, 'utf8');
     assert.ok(!auditRaw.includes(created.code), 'Audit log must never leak raw pairing code');
     assert.ok(!auditRaw.includes(phoneToken), 'Audit log must never leak PHONE_TOKEN');
     assert.ok(auditRaw.includes('pair_created'));
-    assert.ok(auditRaw.includes('pair_consumed'));
+    assert.ok(auditRaw.includes('pair_viewed'));
+    assert.ok(auditRaw.includes('pair_exchanged'));
     assert.ok(auditRaw.includes('pair_rejected'));
+    assert.ok(auditRaw.includes('pair_rate_limited'));
   } finally {
     await relay.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

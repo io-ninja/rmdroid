@@ -73,6 +73,7 @@ object RelayWebSocketClient {
     private var currentUrl: String = ""
     private var currentToken: String = ""
     private var currentDeviceId: String = ""
+    private var currentPairCode: String = ""
     private var reconnectDelayMs: Long = INITIAL_RECONNECT_DELAY_MS
     private var reconnectJob: Job? = null
     private var closeWaitJob: Job? = null
@@ -129,7 +130,7 @@ object RelayWebSocketClient {
         }
     }
 
-    fun connect(url: String, token: String, deviceId: String) {
+    fun connect(url: String, token: String, deviceId: String, pairCode: String = "") {
         val socketToClose: WebSocket?
         synchronized(lock) {
             if (url.isBlank() || token.isBlank()) {
@@ -150,6 +151,7 @@ object RelayWebSocketClient {
             currentUrl = url
             currentToken = token
             currentDeviceId = deviceId
+            currentPairCode = pairCode.trim()
             shouldRun = true
             reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
             reconnectJob?.cancel()
@@ -278,6 +280,11 @@ object RelayWebSocketClient {
                 .url(currentUrl)
                 .header("Authorization", "Bearer $currentToken")
                 .header("X-Device-Id", currentDeviceId)
+                .apply {
+                    if (currentPairCode.isNotBlank()) {
+                        header("X-Pair-Code", currentPairCode)
+                    }
+                }
                 .build()
         } catch (e: Exception) {
             connecting.set(false)
@@ -311,6 +318,7 @@ object RelayWebSocketClient {
                 } else {
                     connecting.set(false)
                     connected.set(true)
+                    currentPairCode = ""
                     lastOpenedAtMs = SystemClock.elapsedRealtime()
                     _lastError.value = null
                     _status.value = ConnectionStatus.CONNECTED

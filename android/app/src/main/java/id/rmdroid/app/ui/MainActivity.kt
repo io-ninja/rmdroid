@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -37,14 +38,32 @@ import id.rmdroid.app.service.RelayWebSocketClient
 import id.rmdroid.app.service.RmdroidAccessibilityService
 import id.rmdroid.app.service.RmdroidNotificationListener
 import id.rmdroid.app.service.ScreenCaptureManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PreferencesStore
     private lateinit var logAdapter: ActionLogAdapter
+    private lateinit var deviceId: String
+    private var isPairingInProgress: Boolean = false
+
+    private val pairHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val screenCaptureLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -79,7 +98,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 Toast.makeText(
                     this,
-                    "Izin kamera ditolak. Gunakan tombol Paste Pairing dari clipboard.",
+                    "Izin kamera ditolak. Masukkan kode 6 digit atau gunakan Paste Pairing.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -91,9 +110,15 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         prefs = PreferencesStore(this)
-        val deviceId = prefs.getOrCreateDeviceId()
+        deviceId = prefs.getOrCreateDeviceId()
 
-        binding.editRelayUrl.setText(prefs.relayUrl)
+        val savedUrl = prefs.relayUrl
+        val displayUrl = if (savedUrl.isBlank() || savedUrl == DEFAULT_PLACEHOLDER_URL) {
+            DEFAULT_PUBLIC_RELAY_URL
+        } else {
+            savedUrl
+        }
+        binding.editRelayUrl.setText(displayUrl)
         binding.editPhoneToken.setText(prefs.phoneToken)
         binding.txtDeviceId.text = "Device ID: $deviceId"
 
@@ -103,7 +128,7 @@ class MainActivity : AppCompatActivity() {
             adapter = logAdapter
         }
 
-        setupListeners(deviceId)
+        setupListeners()
         observeState()
         updateKillSwitchUi()
         refreshPermissionsSummary()
@@ -115,7 +140,20 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionsSummary()
     }
 
-    private fun setupListeners(deviceId: String) {
+    private fun setupListeners() {
+        binding.btnPairCode.setOnClickListener {
+            submitPairCodeInput()
+        }
+
+        binding.editPairCode.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                submitPairCodeInput()
+                true
+            } else {
+                false
+            }
+        }
+
         binding.btnScanQrPairing.setOnClickListener {
             val hasCameraPerm = ContextCompat.checkSelfPermission(
                 this,
@@ -242,6 +280,127 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun submitPairCodeInput() {
+        val raw = binding.editPairCode.text?.toString().orEmpty()
+        val code = PairingPayloadParser.normalizeSixDigitCode(raw)
+        if (!PairingPayloadParser.isValidSixDigitCode(code)) {
+            Toast.makeText(this, "Masukkan kode pairing 6 digit angka", Toast.LENGTH_SHORT).show()
+            return
+        }
+        exchangePairCode(code)
+    }
+
+    private fun resolvePairExchangeUrl(): String {
+        val rawRelayUrl = binding.editRelayUrl.text?.toString().orEmpty().trim()
+        if (rawRelayUrl.isBlank() || rawRelayUrl == DEFAULT_PLACEHOLDER_URL) {
+            return "$DEFAULT_PUBLIC_PAIR_BASE_URL/pair/exchange"
+        }
+        val parsed = runCatching { Uri.parse(rawRelayUrl) }.getOrNull()
+        val authority = parsed?.encodedAuthority
+        if (parsed == null || authority.isNullOrBlank()) {
+            return "$DEFAULT_PUBLIC_PAIR_BASE_URL/pair/exchange"
+        }
+        val httpScheme = when (parsed.scheme?.lowercase()) {
+            "ws", "http" -> "http"
+            "wss", "https" -> "https"
+            else -> return "$DEFAULT_PUBLIC_PAIR_BASE_URL/pair/exchange"
+        }
+        return "$httpScheme://$authority/pair/exchange"
+    }
+
+    private fun setPairUiLoading(loading: Boolean) {
+        isPairingInProgress = loading
+        binding.btnPairCode.isEnabled = !loading
+        binding.editPairCode.isEnabled = !loading
+        binding.btnPairCode.text = getString(
+            if (loading) R.string.btn_pairing_in_progress else R.string.btn_pair_code
+        )
+    }
+
+    private fun exchangePairCode(code: String) {
+        if (isPairingInProgress) return
+        setPairUiLoading(true)
+
+        val exchangeUrl = resolvePairExchangeUrl()
+        val requestJson = JSONObject().apply {
+            put("code", code)
+            put("deviceId", deviceId)
+        }.toString()
+
+        lifecycleScope.launch {
+            try {
+                val (httpCode, responseBody) = withContext(Dispatchers.IO) {
+                    val reqBody = requestJson.toRequestBody(JSON_MEDIA_TYPE)
+                    val request = Request.Builder()
+                        .url(exchangeUrl)
+                        .post(reqBody)
+                        .build()
+                    pairHttpClient.newCall(request).execute().use { resp ->
+                        resp.code to resp.body?.string().orEmpty()
+                    }
+                }
+
+                val json = runCatching { JSONObject(responseBody) }.getOrNull()
+                if (httpCode == 200 && json != null && json.optBoolean("ok", false)) {
+                    val relayUrl = json.optString("relay_url", "").trim()
+                    val phoneToken = json.optString("phone_token", "").trim()
+                    if ((relayUrl.startsWith("wss://") || relayUrl.startsWith("ws://")) && phoneToken.length >= 24) {
+                        binding.editRelayUrl.setText(relayUrl)
+                        binding.editPhoneToken.setText(phoneToken)
+                        binding.editPairCode.setText("")
+                        prefs.relayUrl = relayUrl
+                        prefs.phoneToken = phoneToken
+                        prefs.pendingPairCode = ""
+                        ActionLogStore.record(
+                            "pairing",
+                            "pair_code_exchange",
+                            "OK",
+                            "Pairing kode 6 digit berhasil"
+                        )
+                        if (!prefs.killSwitchActive) {
+                            RelayForegroundService.start(this@MainActivity)
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Pairing berhasil! Menghubungkan ke relay...",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Pairing berhasil! Nonaktifkan Mode Darurat lalu tekan Hubungkan.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Respons pairing dari relay tidak lengkap.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else {
+                    val serverError = json?.optString("error", "").orEmpty().trim()
+                    val msg = serverError.ifEmpty {
+                        when (httpCode) {
+                            429 -> "Terlalu banyak percobaan salah. Coba lagi nanti."
+                            404 -> "Kode pairing tidak valid, sudah digunakan, atau kedaluwarsa."
+                            else -> "Pairing gagal (HTTP $httpCode)"
+                        }
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Gagal menghubungi relay: ${e.message ?: "kesalahan jaringan"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            } finally {
+                setPairUiLoading(false)
+            }
+        }
+    }
+
     private fun launchQrScanner() {
         val options = ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -260,17 +419,31 @@ class MainActivity : AppCompatActivity() {
                 binding.editPhoneToken.setText(parsed.phoneToken)
                 prefs.relayUrl = parsed.relayUrl
                 prefs.phoneToken = parsed.phoneToken
+                prefs.pendingPairCode = parsed.pairCode
                 ActionLogStore.record(
                     "pairing",
                     "pair_imported",
                     "OK",
                     "URL & token diisi otomatis dari $sourceLabel"
                 )
-                Toast.makeText(
-                    this,
-                    "Pairing dari $sourceLabel berhasil! URL & token terisi. Tekan Hubungkan.",
-                    Toast.LENGTH_LONG
-                ).show()
+                if (!prefs.killSwitchActive) {
+                    RelayForegroundService.start(this)
+                    Toast.makeText(
+                        this,
+                        "Pairing dari $sourceLabel berhasil! Menghubungkan ke relay...",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Pairing dari $sourceLabel berhasil! Nonaktifkan Mode Darurat lalu tekan Hubungkan.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            is PairingParseResult.PairCodeOnly -> {
+                binding.editPairCode.setText(parsed.pairCode)
+                exchangePairCode(parsed.pairCode)
             }
             is PairingParseResult.TokenOnly -> {
                 binding.editPhoneToken.setText(parsed.phoneToken)
@@ -395,5 +568,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val DEFAULT_PLACEHOLDER_URL = "wss://your-relay.example.com/ws/phone"
         private const val DEFAULT_PUBLIC_RELAY_URL = "wss://rmdroid.i-o.my.id/ws/phone"
+        private const val DEFAULT_PUBLIC_PAIR_BASE_URL = "https://rmdroid.i-o.my.id"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

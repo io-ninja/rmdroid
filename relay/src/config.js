@@ -100,7 +100,7 @@ export function loadRelayConfig(overrides = {}) {
   ).trim();
   const pairTtlMs = Math.max(
     1000,
-    Math.min(3600000, Number(env.PAIR_TTL_MS ?? 600000))
+    Math.min(3600000, Number(env.PAIR_TTL_MS ?? 900000))
   );
 
   return {

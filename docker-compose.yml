@@ -14,7 +14,7 @@ services:
       PAIR_STORE_PATH: "/app/relay/data/pair-codes.json"
       RELAY_PUBLIC_URL: "${RELAY_PUBLIC_URL:-https://rmdroid.i-o.my.id}"
       RELAY_PUBLIC_WS_URL: "${RELAY_PUBLIC_WS_URL:-wss://rmdroid.i-o.my.id/ws/phone}"
-      PAIR_TTL_MS: "${PAIR_TTL_MS:-600000}"
+      PAIR_TTL_MS: "${PAIR_TTL_MS:-900000}"
     # Hanya bind ke 127.0.0.1; akses HP publik lewat Cloudflare Tunnel.
     # Catatan VPS uy: 127.0.0.1:8787 sedang dipakai headroom.service,
     # jadi host publish default diarahkan ke 127.0.0.1:8789 (port container tetap 8787).
