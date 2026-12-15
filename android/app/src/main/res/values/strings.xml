@@ -3,7 +3,7 @@
     <string name="app_name">rmdroid</string>
     <string name="notif_listener_label">rmdroid Notification Reader</string>
     <string name="accessibility_service_label">rmdroid Screen Control</string>
-    <string name="accessibility_service_description">Memungkinkan agen AI membaca pohon UI, tap, swipe, dan mengetik hanya setelah persetujuan eksplisit per aksi dari Anda.</string>
+    <string name="accessibility_service_description">Memungkinkan agen AI membaca pohon UI, mengambil screenshot layar, tap, swipe, dan mengetik hanya setelah persetujuan eksplisit per aksi dari Anda.</string>
     <string name="channel_service_name">Koneksi Relay rmdroid</string>
     <string name="channel_service_desc">Notifikasi foreground service koneksi WebSocket keluar ke relay.</string>
     <string name="channel_approval_name">Permintaan Izin Aksi rmdroid</string>

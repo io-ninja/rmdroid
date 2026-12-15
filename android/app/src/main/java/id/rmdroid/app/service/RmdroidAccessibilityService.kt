@@ -2,12 +2,19 @@ package id.rmdroid.app.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -173,6 +180,122 @@ class RmdroidAccessibilityService : AccessibilityService() {
         )
         if (!dispatched) return false
         return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    suspend fun captureScreenshotBitmap(timeoutMs: Long = 5000L): Bitmap {
+        val firstAttempt = takeScreenshotOnce(timeoutMs)
+        val finalAttempt = if (
+            firstAttempt is ScreenshotAttempt.Error &&
+            firstAttempt.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+        ) {
+            delay(1100L)
+            takeScreenshotOnce(timeoutMs)
+        } else {
+            firstAttempt
+        }
+
+        return when (finalAttempt) {
+            is ScreenshotAttempt.Success -> finalAttempt.bitmap
+            is ScreenshotAttempt.Error -> throw IllegalStateException(finalAttempt.message)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun takeScreenshotOnce(timeoutMs: Long): ScreenshotAttempt {
+        val deferred = CompletableDeferred<ScreenshotAttempt>()
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                Dispatchers.IO.asExecutor(),
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hardwareBuffer = screenshot.hardwareBuffer
+                        val colorSpace = screenshot.colorSpace
+                        var hwBitmap: Bitmap? = null
+                        try {
+                            hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
+                            if (hwBitmap == null) {
+                                deferred.complete(
+                                    ScreenshotAttempt.Error(
+                                        -1,
+                                        "Accessibility screenshot gagal: HardwareBuffer tidak dapat dikonversi ke Bitmap"
+                                    )
+                                )
+                                return
+                            }
+                            val softwareBitmap: Bitmap? = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            if (softwareBitmap == null) {
+                                deferred.complete(
+                                    ScreenshotAttempt.Error(
+                                        -1,
+                                        "Accessibility screenshot gagal: Bitmap ARGB_8888 tidak dapat dibuat"
+                                    )
+                                )
+                                return
+                            }
+                            if (!deferred.complete(ScreenshotAttempt.Success(softwareBitmap))) {
+                                softwareBitmap.recycle()
+                            }
+                        } catch (t: Throwable) {
+                            deferred.complete(
+                                ScreenshotAttempt.Error(
+                                    -1,
+                                    "Accessibility screenshot gagal saat memproses gambar: ${t.message ?: t.javaClass.simpleName}"
+                                )
+                            )
+                        } finally {
+                            runCatching { hwBitmap?.recycle() }
+                            runCatching { hardwareBuffer.close() }
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        deferred.complete(
+                            ScreenshotAttempt.Error(errorCode, formatTakeScreenshotError(errorCode))
+                        )
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            return ScreenshotAttempt.Error(
+                -1,
+                "AccessibilityService.takeScreenshot gagal dipanggil: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+
+        val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (result == null) {
+            deferred.cancel()
+            return ScreenshotAttempt.Error(
+                -1,
+                "Timeout saat mengambil screenshot via AccessibilityService"
+            )
+        }
+        return result
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun formatTakeScreenshotError(errorCode: Int): String = when (errorCode) {
+        ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR ->
+            "AccessibilityService.takeScreenshot error internal (code=$errorCode)"
+        ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
+            "AccessibilityService belum memiliki izin takeScreenshot (code=$errorCode). Nonaktifkan lalu aktifkan ulang layanan Accessibility rmdroid setelah update."
+        ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
+            "Interval pengambilan screenshot Accessibility terlalu cepat (code=$errorCode)"
+        ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY ->
+            "Display default tidak valid untuk screenshot Accessibility (code=$errorCode)"
+        5 ->
+            "Window aktif tidak valid untuk screenshot Accessibility (code=$errorCode)"
+        6 ->
+            "Layar saat ini dilindungi FLAG_SECURE sehingga screenshot diblokir sistem (code=$errorCode)"
+        else ->
+            "AccessibilityService.takeScreenshot gagal (code=$errorCode)"
+    }
+
+    private sealed class ScreenshotAttempt {
+        data class Success(val bitmap: Bitmap) : ScreenshotAttempt()
+        data class Error(val errorCode: Int, val message: String) : ScreenshotAttempt()
     }
 
     companion object {

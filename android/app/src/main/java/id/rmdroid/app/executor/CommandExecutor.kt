@@ -182,8 +182,10 @@ class CommandExecutor(
 
     fun buildCapabilitiesJson(): JSONObject = JSONObject().apply {
         put("accessibility", RmdroidAccessibilityService.isReady)
+        put("accessibilityScreenshot", ScreenCaptureManager.isAccessibilityScreenshotReady)
+        put("screenshot", ScreenCaptureManager.isReady)
         put("notificationListener", RmdroidNotificationListener.isConnected)
-        put("mediaProjection", ScreenCaptureManager.isReady)
+        put("mediaProjection", ScreenCaptureManager.isMediaProjectionReady)
         put("location", hasLocationPermission())
         put("storage", hasStoragePermission())
     }

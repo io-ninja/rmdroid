@@ -525,7 +525,8 @@ class MainActivity : AppCompatActivity() {
     private fun refreshPermissionsSummary() {
         val acc = RmdroidAccessibilityService.isReady
         val notif = RmdroidNotificationListener.isConnected
-        val proj = ScreenCaptureManager.isReady
+        val accShot = ScreenCaptureManager.isAccessibilityScreenshotReady
+        val proj = ScreenCaptureManager.isMediaProjectionReady
         val loc = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.ACCESS_FINE_LOCATION
@@ -555,9 +556,18 @@ class MainActivity : AppCompatActivity() {
         fun flag(ok: Boolean) = if (ok) "[OK]" else "[BELUM]"
 
         binding.txtPermissionsSummary.text = buildString {
-            appendLine("${flag(acc)} Accessibility (kontrol layar & UI tree)")
+            appendLine("${flag(acc)} Accessibility (kontrol layar, UI tree & screenshot)")
             appendLine("${flag(notif)} Notification Listener (baca notifikasi)")
-            appendLine("${flag(proj)} MediaProjection (screenshot)")
+            if (ScreenCaptureManager.isAccessibilityScreenshotSupported) {
+                val shotStatus = when {
+                    accShot -> "[OK] Screenshot via Accessibility (utama)"
+                    proj -> "[OK] Screenshot via MediaProjection (fallback)"
+                    else -> "[BELUM] Screenshot (aktifkan Accessibility atau MediaProjection)"
+                }
+                appendLine(shotStatus)
+            } else {
+                appendLine("${flag(proj)} MediaProjection (screenshot)")
+            }
             appendLine("${flag(loc)} Lokasi GPS/Jaringan")
             appendLine("${flag(storage)} Akses File (/sdcard)")
             appendLine("${flag(postNotif)} Izin Notifikasi Popup")
