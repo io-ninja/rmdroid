@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">rmdroid</string>
+    <string name="notif_listener_label">rmdroid Notification Reader</string>
+    <string name="accessibility_service_label">rmdroid Screen Control</string>
+    <string name="accessibility_service_description">Memungkinkan agen AI membaca pohon UI, tap, swipe, dan mengetik hanya setelah persetujuan eksplisit per aksi dari Anda.</string>
+    <string name="channel_service_name">Koneksi Relay rmdroid</string>
+    <string name="channel_service_desc">Notifikasi foreground service koneksi WebSocket keluar ke relay.</string>
+    <string name="channel_approval_name">Permintaan Izin Aksi rmdroid</string>
+    <string name="channel_approval_desc">Popup persetujuan per aksi sensitif dari agen AI.</string>
+    <string name="emergency_kill_switch">MATIKAN DARURAT</string>
+    <string name="reenable_kill_switch">NONAKTIFKAN MODE DARURAT</string>
+    <string name="btn_approve">IZINKAN</string>
+    <string name="btn_deny">TOLAK</string>
+</resources>

@@ -1,0 +1,32 @@
+# Secrets & local runtime files
+.env
+.env.*
+!.env.example
+relay/data/
+relay/logs/
+build.log
+
+# Node
+node_modules/
+npm-debug.log*
+.npm/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+android/app/*.iml
+android/captures/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

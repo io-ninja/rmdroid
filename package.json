@@ -1,0 +1,14 @@
+{
+  "name": "rmdroid",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Remote Android MCP control with explicit per-action user approval",
+  "type": "module",
+  "scripts": {
+    "gen-env": "node scripts/generate-env.mjs",
+    "start:relay": "node relay/src/index.js",
+    "start:mcp": "node mcp/src/index.js",
+    "mock-phone": "node relay/src/mock-phone.js",
+    "test": "node --test tests/e2e.test.mjs"
+  }
+}
