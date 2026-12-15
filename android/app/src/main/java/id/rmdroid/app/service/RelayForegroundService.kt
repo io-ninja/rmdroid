@@ -26,25 +26,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RelayForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var prefs: PreferencesStore
     private lateinit var executor: CommandExecutor
-    private lateinit var wsClient: RelayWebSocketClient
     private var hasMediaProjectionType = false
 
     override fun onCreate() {
         super.onCreate()
         prefs = PreferencesStore(this)
         executor = CommandExecutor(this, prefs)
-        wsClient = RelayWebSocketClient(
-            scope = serviceScope,
+        synchronized(serviceLock) {
+            activeServiceInstance = this
+            isServiceRunning.set(true)
+        }
+        RelayWebSocketClient.attachHandlers(
+            owner = this,
             onCommand = { cmd ->
                 serviceScope.launch {
                     val outcome = executor.handle(cmd)
-                    wsClient.sendResponse(
+                    RelayWebSocketClient.sendResponse(
                         commandId = cmd.id,
                         status = outcome.status,
                         approval = outcome.approval,
@@ -67,7 +71,7 @@ class RelayForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                wsClient.disconnect("Stopped by user", isKillSwitch = false)
+                RelayWebSocketClient.disconnect("Stopped by user", isKillSwitch = false)
                 ApprovalManager.cancelAll(this, ApprovalDecision.CANCELLED)
                 ScreenCaptureManager.release()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -100,7 +104,14 @@ class RelayForegroundService : Service() {
                 val url = prefs.relayUrl
                 val token = prefs.phoneToken
                 val deviceId = prefs.getOrCreateDeviceId()
-                wsClient.connect(url, token, deviceId)
+                if (url.isBlank() || token.isBlank()) {
+                    RelayWebSocketClient.disconnect("Missing relay configuration", isKillSwitch = false)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                // Singleton client ignores duplicate connect calls when already connecting/connected
+                RelayWebSocketClient.connect(url, token, deviceId)
                 return START_STICKY
             }
         }
@@ -109,7 +120,7 @@ class RelayForegroundService : Service() {
     private fun handleKillSwitch() {
         prefs.killSwitchActive = true
         ApprovalManager.cancelAll(this, ApprovalDecision.DENIED)
-        wsClient.disconnect("Emergency kill switch activated", isKillSwitch = true)
+        RelayWebSocketClient.disconnect("Emergency kill switch activated", isKillSwitch = true)
         ScreenCaptureManager.release()
         ActionLogStore.record("kill-switch", "emergency_kill_switch", "ACTIVATED", "Semua koneksi diputus")
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -161,8 +172,24 @@ class RelayForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        wsClient.disconnect("Service destroyed", isKillSwitch = prefs.killSwitchActive)
-        ScreenCaptureManager.release()
+        val isActiveInstance = synchronized(serviceLock) {
+            if (activeServiceInstance === this) {
+                activeServiceInstance = null
+                isServiceRunning.set(false)
+                true
+            } else {
+                false
+            }
+        }
+        if (isActiveInstance) {
+            RelayWebSocketClient.disconnectIfOwner(
+                owner = this,
+                reason = "Service destroyed",
+                isKillSwitch = prefs.killSwitchActive
+            )
+            RelayWebSocketClient.detachHandlers(this)
+            ScreenCaptureManager.release()
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -178,7 +205,21 @@ class RelayForegroundService : Service() {
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
 
+        private val serviceLock = Any()
+
+        @Volatile
+        private var activeServiceInstance: RelayForegroundService? = null
+
+        private val isServiceRunning = AtomicBoolean(false)
+
         fun start(context: Context) {
+            val prefs = PreferencesStore(context)
+            val url = prefs.relayUrl
+            val token = prefs.phoneToken
+            val deviceId = prefs.getOrCreateDeviceId()
+            if (isServiceRunning.get() && RelayWebSocketClient.isActiveFor(url, token, deviceId)) {
+                return
+            }
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_START
             }
@@ -186,18 +227,18 @@ class RelayForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            RelayWebSocketClient.disconnect("Stopped by user", isKillSwitch = false)
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
             runCatching { context.startService(intent) }
-            RelayWebSocketClient.markDisconnected()
         }
 
         fun triggerEmergencyKillSwitch(context: Context) {
             val prefs = PreferencesStore(context)
             prefs.killSwitchActive = true
             ApprovalManager.cancelAll(context, ApprovalDecision.DENIED)
-            RelayWebSocketClient.markKillSwitch()
+            RelayWebSocketClient.disconnect("Emergency kill switch activated", isKillSwitch = true)
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_KILL_SWITCH
             }

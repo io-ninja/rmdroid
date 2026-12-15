@@ -160,6 +160,15 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "PHONE_TOKEN minimal 24 karakter", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
+            if (RelayWebSocketClient.isActiveFor(url, token, deviceId)) {
+                val msg = if (RelayWebSocketClient.isConnected()) {
+                    "Sudah terhubung ke relay"
+                } else {
+                    "Sedang menghubungkan ke relay..."
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             prefs.relayUrl = url
             prefs.phoneToken = token
             RelayForegroundService.start(this)
